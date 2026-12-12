@@ -1,0 +1,132 @@
+---
+title: "無料のCloudflareでMinecraftサーバーを動かす"
+date: 2026-12-02
+description: "Minecraft on Cloudflare Workers without Spectrum"
+tags: ["cloudflare", "minecraft"]
+---
+
+この記事はZenn版のミラーです。
+
+https://zenn.dev/yadokani389/articles/workers-ws-minecraft-20261202
+
+Cloudflare WorkersのFreeプランでMinecraft Javaサーバーを動かし、手元のブリッジ経由で接続できるようにしました。
+
+## 背景
+
+CloudflareがRustの `wasm32-unknown-emscripten` ターゲットをWorkersで実験的にサポートしました。
+発表記事の最後には、Rust製のMinecraft Javaサーバー「Pumpkin」をDurable Objectで動かすデモが載っています。
+Tokioで動くPumpkinをWebAssemblyにコンパイルし、普段使っているMinecraftクライアントから接続できます。
+
+https://blog.cloudflare.com/rust-workers-emscripten-target/
+
+このデモでは、WorkerがMinecraftクライアントからのTCP接続を直接受け付けます。
+この機能はTCP inboundと呼ばれ、Cloudflareが別の記事で紹介しています。
+2026年11月には公開ベータになりました。
+しかし、インターネットからWorkerにTCP接続を届けるにはSpectrumが必要で、Freeプランでは利用できません :cry:。
+
+- [TCP inboundの発表記事](https://blog.cloudflare.com/grpc-workers/)
+- [公開ベータの告知](https://developers.cloudflare.com/changelog/post/2026-11-19-inbound-tcp/)
+- [Spectrumの設定条件](https://developers.cloudflare.com/spectrum/how-to/route-tcp-traffic-to-a-worker/)
+
+**そこで、Spectrumなしで公開できるように、公式デモをフォークしてWebSocketで接続する経路を追加しました。**
+
+https://github.com/yadokani389/rust-workers-minecraft
+
+## MinecraftのTCP通信をWebSocketで中継する
+
+Minecraft JavaはTCPで接続するので、プレイヤーのPCで `mc-wss-bridge` というブリッジを起動します。ブリッジは `127.0.0.1:25565` でMinecraftからのTCP接続を待ち、WorkerとはWebSocketでバイト列を送り合います。
+
+```mermaid
+flowchart TB
+    accTitle: Minecraft JavaからCloudflareへの接続経路
+    accDescr: ローカルのブリッジを使うWebSocket経路と、有料ゾーンが必要なSpectrum経路
+    player["Minecraft Java"]
+    player -->|"TCP（ローカル）"| bridge["mc-wss-bridge"]
+    player -->|TCP| spectrum["Spectrum<br/>有料ゾーンが必要"]
+    bridge -->|WSS| wsWorker["Worker"]
+    spectrum -->|TCP| tcpWorker["Worker<br/>connect()"]
+    wsWorker -->|"Upgradeを転送"| world["Durable Object<br/>Pumpkin"]
+    tcpWorker --> world
+
+    classDef paid fill:#ffe6ba,stroke:#a15a00,color:#4a2600,stroke-width:2px
+    class spectrum paid
+```
+
+Durable ObjectはWebSocketで受け取ったバイト列を仮想ソケットに渡すので、Pumpkinは既存のTCPリスナーで接続を受け付けられます。
+
+このサーバーはMinecraftアカウントを認証しない設定です。トークンを使う場合は、信頼できる参加者にだけ共有します。
+
+## WebSocketを受け付ける場所を変えた
+
+ブリッジからの接続を処理するWorkerには、HTTPリクエストごとにCPU時間の上限があります。Freeプランは10ミリ秒、Paidプランは既定で30秒です。CPU時間はコードの実行に使った時間で、通信の待ち時間は含みません。[WorkersのCPU時間制限](https://developers.cloudflare.com/workers/platform/limits/#cpu-time)
+
+Pumpkinが動くDurable Objectには、Workerとは別にCPU時間の枠があります。この枠はFreeプランでも30秒で、HTTPリクエストやWebSocketメッセージを受信するたびに戻ります。[Durable ObjectsのCPU時間制限](https://developers.cloudflare.com/durable-objects/platform/limits/#can-i-increase-durable-objects-cpu-limit)
+
+最初の実装ではWorkerでWebSocketを受け付け、ワールドのDurable Objectへ別のTCP接続を開いていました。この構成でもログインできましたが、Durable ObjectのCPU時間枠はTCP接続では更新されません。Pumpkinが動き続けるとCPU時間が積み上がり、長時間のセッションでは上限に達したのか接続が切れてしまいました。
+
+そこで、Workerがアップグレード要求を転送し、Durable Object自身がWebSocketを受け付ける構成に変えました。Durable Objectがプレイヤーからのメッセージを受け取り、CPU時間枠が更新されます。
+
+## 本番で接続を試した結果
+
+Freeプランの本番環境にMinecraftクライアントから接続し、サーバーのTPSを測りました。
+描画距離とシミュレーション距離は同じ値にしています。
+
+| 距離 | 人数 | 結果                           |
+| ---: | ---: | ------------------------------ |
+|    3 |  3人 | 20秒間、約20 TPSで切断なし     |
+|    4 |  2人 | 13分30秒間、約20 TPSで切断なし |
+|    8 |  1人 | 5回とも入室できず              |
+
+### メモリの上限と描画距離
+
+Cloudflare Workersのメモリ上限はFree・Paid共通で、isolateあたり128 MBです。JavaScriptのヒープやWebAssemblyの割り当ても含み、上限を超えるとリクエストに失敗する場合があります。
+描画距離を伸ばしたせいでメモリが足りなくなり入室できなかったのでは？と思っています。
+[Workersのメモリ制限](https://developers.cloudflare.com/workers/platform/limits/#memory)
+
+### Freeプランで遊べる時間の目安
+
+本番でプレイ中のSQLiteへの書き込みは5分あたり1,000〜1,400行でした。このペースでFreeプランを使うと、1日10万行の書き込み枠に約6〜8時間で達する計算です。[Durable Objectsの料金と無料枠](https://developers.cloudflare.com/durable-objects/platform/pricing/)
+
+1ワールドを24時間動かした場合、Durable Objectの稼働量（Duration）は約11,100 GB-sで、1日13,000 GB-sの枠内です。接続や受信メッセージが多いと、1日10万件のリクエスト枠を先に使い切ることもあります。[Durable Objectsの課金項目](https://developers.cloudflare.com/durable-objects/platform/pricing/#compute-billing)
+
+### Paidプランで毎日遊ぶといくらか
+
+2人で1日4時間ずつ30日間遊ぶ場合、条件次第で月額5米ドルに収まります。Durable Objectが1人あたり毎秒20件のWebSocketメッセージを受け取ると仮定した例です。課金上は受信メッセージ20件で1リクエストなので、メッセージだけで月86.4万リクエストになります。接続時などの分を足して月100万リクエスト以内で、ほかの利用枠にも余裕があれば基本料金で済みます。[Workersの料金](https://developers.cloudflare.com/workers/platform/pricing/) · [Durable Objectsのリクエスト課金](https://developers.cloudflare.com/durable-objects/platform/pricing/#compute-billing)
+
+1ワールドを31日間動かし続けた場合の稼働量は約34万 GB-sで、月40万 GB-sの枠内です。SQLiteへの書き込みも、プレイ中に測ったペースが31日間続いた場合は約900万〜1,250万行で、月5,000万行の枠に収まります。[Durable Objectsの料金](https://developers.cloudflare.com/durable-objects/platform/pricing/)
+
+Paidで利用枠が増えても、入室時にどこまで距離を伸ばせるかや、何人で安定して遊べるかは別に測る必要があります。
+
+## 遊んでみる
+
+### 接続用トークン
+
+接続用トークンは任意です。Workerのシークレット `MC_BRIDGE_TOKEN` を設定しなければ、URLを知っている人は誰でも `/minecraft` に接続できます。
+
+攻撃などで接続を繰り返されると、Durable Objectのリクエスト数や稼働時間が増えてしまうので、設定できるようにしました。
+Freeプランでは利用枠を消費し、有料プランでは利用枠を超えた分に料金がかかります。
+トークンを設定すると、Workerはブリッジから `Authorization` ヘッダーで受け取った値を照合し、一致したリクエストだけをDurable Objectへ渡します。
+
+### 自分のCloudflareアカウントにデプロイする
+
+`./scripts/setup.sh`を実行した後、`worker.config.json` の `domains` を自分のドメインに変更し、`pnpm run deploy` でデプロイします。
+トークンを使う場合はWorkerのシークレット `MC_BRIDGE_TOKEN` に登録します。
+
+### プレイヤーの接続手順
+
+サーバーの管理者から、自分のOSに合う[ブリッジのアーカイブ](https://github.com/yadokani389/rust-workers-minecraft/releases/)と `wss://` で始まる接続先URLを受け取ります。サーバーでトークンを設定している場合は、接続用トークンも必要です。接続にはMinecraft Java 26.3を使い、Modの導入は不要です。
+
+1. アーカイブを展開し、そのフォルダをターミナルで開く。Linux・macOSでは `./mc-wss-bridge`、WindowsのPowerShellでは `.\mc-wss-bridge.exe` を実行する。
+2. `The server's WebSocket URL` と表示されたら、受け取ったURLを入力する。表示された既定のURLを使う場合はEnterを押す。
+3. `Local TCP port for Minecraft` ではEnterを押して `25565` を使う。すでに使用中なら、ブリッジを起動し直して `25566` など空いているポートを指定する。
+4. `Bridge token (Enter to skip)` が表示されたら、受け取ったトークンを貼り付けてEnterを押す。入力したトークンは画面に表示されない。トークンがなければそのままEnterを押す。
+5. ブリッジを起動したまま、同じPCでMinecraftを開く。「マルチプレイ」から直接接続を選び、ブリッジが `Join with Minecraft Java` の後ろに表示したアドレスを入力する。既定のアドレスは `127.0.0.1:25565`。
+
+実行ディレクトリに`.env`を配置しても設定できます。
+
+## 感想
+
+プレイヤー側ではブリッジを起動する手間が増えますが、Cloudflare側ではSpectrumを構成せず公開できるようになりました。
+しかし、Freeプランだからかメモリ上限の問題かはわかりませんでしたが安定動作はしませんでした。
+もう少しメモリ上限などが緩くなれば最強の格安サーバーになる可能性を感じました。
+もしちゃんと使うならSpectrumを使いましょうね...!

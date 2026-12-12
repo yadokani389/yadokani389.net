@@ -114,4 +114,26 @@ const pagefindDateValue = date.getTime().toString();
   [data-article-body] h3[id] {
     scroll-margin-block-start: 7rem;
   }
+
+  [data-article-body] figure[data-mermaid-diagram] {
+    --pele-bg: var(--color-sand-50);
+    --pele-fg: var(--color-ink-900);
+    --pele-muted: var(--color-ink-500);
+    --pele-line: var(--color-ink-700);
+    --pele-surface: var(--color-sand-100);
+    --pele-surface-alt: var(--color-sand-200);
+    --pele-border: var(--color-sand-300);
+
+    margin-block: 2rem;
+    padding: 1rem;
+    border: 1px solid var(--color-sand-200);
+    border-radius: 1rem;
+    background-color: var(--pele-bg);
+    overflow-x: auto;
+  }
+
+  [data-article-body] figure[data-mermaid-diagram] svg {
+    display: block;
+    margin-inline: auto;
+  }
 </style>

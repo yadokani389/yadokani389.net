@@ -9,6 +9,7 @@ import process from "node:process";
 import { SITE_URL } from "./src/consts";
 import { isTagArchive } from "./src/seo/indexing";
 import rehypeBudoux from "./src/lib/rehype-budoux";
+import rehypeMermaid from "./src/lib/rehype-mermaid";
 import remarkCodeFilename from "./src/lib/remark-code-filename";
 import shikiCodeFilenameTransformer from "./src/lib/shiki-code-filename-transformer";
 import rehypeTypst from "@myriaddreamin/rehype-typst";
@@ -37,6 +38,10 @@ export default defineConfig({
     },
   },
   markdown: {
+    syntaxHighlight: {
+      type: "shiki",
+      excludeLangs: ["mermaid"],
+    },
     shikiConfig: {
       themes: {
         light: "github-light",
@@ -60,7 +65,7 @@ export default defineConfig({
           },
         ],
       ],
-      rehypePlugins: [rehypeBudoux, rehypeTypst],
+      rehypePlugins: [rehypeBudoux, rehypeTypst, rehypeMermaid],
     }),
   },
 });
